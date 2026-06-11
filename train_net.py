@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Set
 
 import torch
 
+os.environ["DETECTRON2_DATASETS"] = "/data/LuxiLi"
 import detectron2.utils.comm as comm
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
