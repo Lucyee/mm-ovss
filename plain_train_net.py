@@ -231,11 +231,13 @@ class SemSegGzeroEvaluator(DatasetEvaluator):
 # MaskFormer
 from cat_seg import (
     DETRPanopticDatasetMapper,
+    DeliverMultimodalSemanticDatasetMapper,
     MaskFormerPanopticDatasetMapper,
     MaskFormerSemanticDatasetMapper,
     SemanticSegmentorWithTTA,
     add_mask_former_config,
 )
+from cat_seg.data.datasets.register_deliver import register_deliver
 
 
 def create_ddp_model(model, *, fp16_compression=False, **kwargs):
@@ -376,6 +378,8 @@ class Trainer(DefaultTrainer):
         # DETR-style dataset mapper for COCO panoptic segmentation
         elif cfg.INPUT.DATASET_MAPPER_NAME == "detr_panoptic":
             mapper = DETRPanopticDatasetMapper(cfg, True)
+        elif cfg.INPUT.DATASET_MAPPER_NAME == "deliver_multimodal_semantic":
+            mapper = DeliverMultimodalSemanticDatasetMapper(cfg, True)
         else:
             mapper = None
         return build_detection_train_loader(cfg, mapper=mapper)
@@ -496,6 +500,13 @@ def setup(args):
     add_mask_former_config(cfg)
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
+    if hasattr(cfg.DATASETS, "DELIVER_ROOT"):
+        register_deliver(
+            root=cfg.DATASETS.DELIVER_ROOT,
+            modals=list(cfg.DATASETS.DELIVER_MODALS),
+            qwen_labels=cfg.DATASETS.DELIVER_QWEN_LABELS,
+            case=cfg.DATASETS.DELIVER_CASE,
+        )
     cfg.freeze()
     default_setup(cfg, args)
     # Setup logger for "mask_former" module

@@ -188,6 +188,7 @@ class CATSegPredictor(nn.Module):
         if self.cache is not None and not self.training:
             return self.cache
         
+        num_templates = len(templates)
         if self.tokens is None or prompt is not None:
             tokens = []
             for classname in classnames:
@@ -201,7 +202,9 @@ class CATSegPredictor(nn.Module):
                 else: 
                     texts = clip.tokenize(texts).cuda()
                 tokens.append(texts)
-            tokens = torch.stack(tokens, dim=0).squeeze(1)
+            tokens = torch.stack(tokens, dim=0)
+            if tokens.ndim == 3:
+                tokens = tokens.flatten(0, 1)
             if prompt is None:
                 self.tokens = tokens
         elif self.tokens is not None and prompt is None:
@@ -209,9 +212,7 @@ class CATSegPredictor(nn.Module):
 
         class_embeddings = clip_model.encode_text(tokens, prompt)
         class_embeddings = class_embeddings / class_embeddings.norm(dim=-1, keepdim=True)
-        
-        
-        class_embeddings = class_embeddings.unsqueeze(1)
+        class_embeddings = class_embeddings.reshape(len(classnames), num_templates, -1)
         
         if not self.training:
             self.cache = class_embeddings

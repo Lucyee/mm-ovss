@@ -13,6 +13,9 @@ from .data.dataset_mappers.mask_former_panoptic_dataset_mapper import (
 from .data.dataset_mappers.mask_former_semantic_dataset_mapper import (
     MaskFormerSemanticDatasetMapper,
 )
+from .data.dataset_mappers.deliver_multimodal_dataset_mapper import (
+    DeliverMultimodalSemanticDatasetMapper,
+)
 
 # models
 from .cat_seg_model import CATSeg

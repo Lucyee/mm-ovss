@@ -4,20 +4,23 @@ MaskFormer Training Script.
 
 This script is a simplified version of the training script in detectron2/tools.
 """
+
+
 import copy
 import itertools
 import logging
 import os
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
 from collections import OrderedDict
 from typing import Any, Dict, List, Set
 
 import torch
 
-os.environ["DETECTRON2_DATASETS"] = "/data/LuxiLi"
 import detectron2.utils.comm as comm
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.data import MetadataCatalog, build_detection_train_loader
+from detectron2.data import MetadataCatalog, build_detection_train_loader, build_detection_test_loader
 from detectron2.engine import DefaultTrainer, default_argument_parser, default_setup, launch
 from detectron2.evaluation import CityscapesInstanceEvaluator, CityscapesSemSegEvaluator, \
     COCOEvaluator, COCOPanopticEvaluator, DatasetEvaluators, SemSegEvaluator, verify_results, \
@@ -33,6 +36,7 @@ from PIL import Image
 import glob
 
 import pycocotools.mask as mask_util
+os.environ["DETECTRON2_DATASETS"] = "/data/LuxiLi"
 
 from detectron2.data import DatasetCatalog, MetadataCatalog
 from detectron2.utils.comm import all_gather, is_main_process, synchronize
@@ -71,14 +75,65 @@ class VOCbEvaluator(SemSegEvaluator):
 
             self._predictions.extend(self.encode_json_sem_seg(pred, input["file_name"]))
 
+
+class DeliverSemSegEvaluator(SemSegEvaluator):
+    """
+    DELIVER labels are 1-based on disk, while the model predicts 0-based ids.
+    Some DELIVER semantic masks also have a different resolution from RGB images,
+    so resize predictions to the GT mask size before computing the confusion matrix.
+    """
+    def process(self, inputs, outputs):
+        for input, output in zip(inputs, outputs):
+            output = output["sem_seg"].argmax(dim=0).to(self._cpu_device)
+            pred = np.array(output, dtype=np.int64)
+            with PathManager.open(self.input_file_to_gt_file[input["file_name"]], "rb") as f:
+                gt = np.array(Image.open(f), dtype=np.int64)
+            if gt.ndim == 3:
+                gt = gt[:, :, 0]
+            target_h = input.get("height", pred.shape[0])
+            target_w = input.get("width", pred.shape[1])
+            if gt.shape != (target_h, target_w):
+                gt = np.array(
+                    Image.fromarray(gt.astype(np.uint8)).resize(
+                        (target_w, target_h),
+                        resample=Image.NEAREST,
+                    ),
+                    dtype=np.int64,
+                )
+
+            valid = gt != self._ignore_label
+            gt[valid] -= 1
+            gt[gt < 0] = self._ignore_label
+
+            if pred.shape != gt.shape:
+                pred = np.array(
+                    Image.fromarray(pred.astype(np.uint8)).resize(
+                        (gt.shape[1], gt.shape[0]),
+                        resample=Image.NEAREST,
+                    ),
+                    dtype=np.int64,
+                )
+
+            gt[gt == self._ignore_label] = self._num_classes
+
+            self._conf_matrix += np.bincount(
+                (self._num_classes + 1) * pred.reshape(-1) + gt.reshape(-1),
+                minlength=self._conf_matrix.size,
+            ).reshape(self._conf_matrix.shape)
+
+            self._predictions.extend(self.encode_json_sem_seg(pred, input["file_name"]))
+
+
 # MaskFormer
 from cat_seg import (
     DETRPanopticDatasetMapper,
+    DeliverMultimodalSemanticDatasetMapper,
     MaskFormerPanopticDatasetMapper,
     MaskFormerSemanticDatasetMapper,
     SemanticSegmentorWithTTA,
     add_cat_seg_config,
 )
+from cat_seg.data.datasets.register_deliver import register_deliver
 
 
 class Trainer(DefaultTrainer):
@@ -100,12 +155,9 @@ class Trainer(DefaultTrainer):
         evaluator_list = []
         evaluator_type = MetadataCatalog.get(dataset_name).evaluator_type
         if evaluator_type in ["sem_seg", "ade20k_panoptic_seg"]:
+            evaluator_cls = DeliverSemSegEvaluator if dataset_name.startswith("deliver_") else SemSegEvaluator
             evaluator_list.append(
-                SemSegEvaluator(
-                    dataset_name,
-                    distributed=True,
-                    output_dir=output_folder,
-                )
+                evaluator_cls(dataset_name, distributed=True, output_dir=output_folder)
             )
 
         if evaluator_type == "sem_seg_background":
@@ -160,9 +212,19 @@ class Trainer(DefaultTrainer):
         # DETR-style dataset mapper for COCO panoptic segmentation
         elif cfg.INPUT.DATASET_MAPPER_NAME == "detr_panoptic":
             mapper = DETRPanopticDatasetMapper(cfg, True)
+        elif cfg.INPUT.DATASET_MAPPER_NAME == "deliver_multimodal_semantic":
+            mapper = DeliverMultimodalSemanticDatasetMapper(cfg, True)
         else:
             mapper = None
         return build_detection_train_loader(cfg, mapper=mapper)
+
+    @classmethod
+    def build_test_loader(cls, cfg, dataset_name):
+        if cfg.INPUT.DATASET_MAPPER_NAME == "deliver_multimodal_semantic":
+            mapper = DeliverMultimodalSemanticDatasetMapper(cfg, False)
+        else:
+            mapper = None
+        return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
 
     @classmethod
     def build_lr_scheduler(cls, cfg, optimizer):
@@ -285,6 +347,12 @@ def setup(args):
     add_cat_seg_config(cfg)
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
+    register_deliver(
+        root=cfg.DATASETS.DELIVER_ROOT,
+        modals=list(cfg.DATASETS.DELIVER_MODALS),
+        qwen_labels=cfg.DATASETS.DELIVER_QWEN_LABELS,
+        case=cfg.DATASETS.DELIVER_CASE,
+    )
     cfg.freeze()
     default_setup(cfg, args)
     # Setup logger for "mask_former" module

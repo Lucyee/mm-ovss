@@ -12,6 +12,10 @@ def add_cat_seg_config(cfg):
     cfg.INPUT.DATASET_MAPPER_NAME = "mask_former_semantic"
 
     cfg.DATASETS.VAL_ALL = ("coco_2017_val_all_stuff_sem_seg",)
+    cfg.DATASETS.DELIVER_ROOT = "/data/LuxiLi/DELIVER"
+    cfg.DATASETS.DELIVER_MODALS = ["img", "depth", "event", "lidar"]
+    cfg.DATASETS.DELIVER_QWEN_LABELS = ""
+    cfg.DATASETS.DELIVER_CASE = ""
 
     # Color augmentation
     cfg.INPUT.COLOR_AUG_SSD = False
@@ -91,3 +95,9 @@ def add_cat_seg_config(cfg):
 
     cfg.MODEL.SEM_SEG_HEAD.CLIP_FINETUNE = "attention"
     cfg.TEST.SLIDING_WINDOW = False
+
+    cfg.MODEL.MULTIMODAL = CN()
+    cfg.MODEL.MULTIMODAL.ENABLED = False
+    cfg.MODEL.MULTIMODAL.MODALS = ["img", "depth", "event", "lidar"]
+    cfg.MODEL.MULTIMODAL.FUSION_HIDDEN_DIM = 256
+    cfg.MODEL.MULTIMODAL.CONTRIBUTION_LOSS_WEIGHT = 10.0
