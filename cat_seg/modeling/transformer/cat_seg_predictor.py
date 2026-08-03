@@ -42,6 +42,9 @@ class CATSegPredictor(nn.Module):
         feature_resolution: tuple,
         window_sizes: tuple,
         attention_type: str,
+        tbf_enabled: bool,
+        think_hidden_dim: int,
+        fusion_zero_init: bool,
     ):
         """
         Args:
@@ -110,6 +113,9 @@ class CATSegPredictor(nn.Module):
             window_size=window_sizes,
             attention_type=attention_type,
             prompt_channel=len(prompt_templates),
+            tbf_enabled=tbf_enabled,
+            think_hidden_dim=think_hidden_dim,
+            fusion_zero_init=fusion_zero_init,
             )
         self.transformer = transformer
         
@@ -145,17 +151,20 @@ class CATSegPredictor(nn.Module):
         ret["feature_resolution"] = cfg.MODEL.SEM_SEG_HEAD.FEATURE_RESOLUTION
         ret["window_sizes"] = cfg.MODEL.SEM_SEG_HEAD.WINDOW_SIZES
         ret["attention_type"] = cfg.MODEL.SEM_SEG_HEAD.ATTENTION_TYPE
+        ret["tbf_enabled"] = cfg.MODEL.TBF_ENABLED
+        ret["think_hidden_dim"] = cfg.MODEL.THINK_HIDDEN_DIM
+        ret["fusion_zero_init"] = cfg.MODEL.FUSION_ZERO_INIT
 
         return ret
 
-    def forward(self, x, vis_guidance, prompt=None, gt_cls=None):
+    def forward(self, x, vis_guidance, prompt=None, gt_cls=None, x_img_feats=None, return_aux=False):
         vis = [vis_guidance[k] for k in vis_guidance.keys()][::-1]
         text = self.class_texts if self.training else self.test_class_texts
         text = [text[c] for c in gt_cls] if gt_cls is not None else text
         text = self.get_text_embeds(text, self.prompt_templates, self.clip_model, prompt)
         
         text = text.repeat(x.shape[0], 1, 1, 1)
-        out = self.transformer(x, text, vis)
+        out = self.transformer(x, text, vis, x_img_feats=x_img_feats, return_aux=return_aux)
         return out
 
     @torch.no_grad()

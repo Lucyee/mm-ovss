@@ -10,12 +10,10 @@ def add_cat_seg_config(cfg):
     # data config
     # select the dataset mapper
     cfg.INPUT.DATASET_MAPPER_NAME = "mask_former_semantic"
+    cfg.INPUT.MODALITY = "rgb"
 
     cfg.DATASETS.VAL_ALL = ("coco_2017_val_all_stuff_sem_seg",)
-    cfg.DATASETS.DELIVER_ROOT = "/data/LuxiLi/DELIVER"
-    cfg.DATASETS.DELIVER_MODALS = ["img", "depth", "event", "lidar"]
-    cfg.DATASETS.DELIVER_QWEN_LABELS = ""
-    cfg.DATASETS.DELIVER_CASE = ""
+    cfg.DATASETS.QWEN_POLICY_ROOT = ""
 
     # Color augmentation
     cfg.INPUT.COLOR_AUG_SSD = False
@@ -94,10 +92,26 @@ def add_cat_seg_config(cfg):
     cfg.SOLVER.CLIP_MULTIPLIER = 0.01
 
     cfg.MODEL.SEM_SEG_HEAD.CLIP_FINETUNE = "attention"
-    cfg.TEST.SLIDING_WINDOW = False
+    cfg.MODEL.TBF_ENABLED = False
+    cfg.MODEL.X_MODALITY = "thermal"
+    cfg.MODEL.X_ADAPTER_DIM = 128
+    cfg.MODEL.THINK_HIDDEN_DIM = 128
+    cfg.MODEL.FUSION_ZERO_INIT = True
 
-    cfg.MODEL.MULTIMODAL = CN()
-    cfg.MODEL.MULTIMODAL.ENABLED = False
-    cfg.MODEL.MULTIMODAL.MODALS = ["img", "depth", "event", "lidar"]
-    cfg.MODEL.MULTIMODAL.FUSION_HIDDEN_DIM = 256
-    cfg.MODEL.MULTIMODAL.CONTRIBUTION_LOSS_WEIGHT = 10.0
+    cfg.LOSS = CN()
+    cfg.LOSS.LAMBDA_REL = 1.0
+    cfg.LOSS.LAMBDA_UTIL = 1.0
+    cfg.LOSS.LAMBDA_CF_MAX = 0.5
+    cfg.LOSS.CF_WARMUP_EPOCHS = 5
+    cfg.LOSS.CF_WARMUP_ITERS = 0
+    cfg.LOSS.CF_TEMPERATURE = 0.5
+
+    cfg.TEST.SLIDING_WINDOW = False
+    cfg.TEST.MAX_SAMPLES = 0
+    cfg.TEST.VIS_SAMPLES = 0
+    cfg.TEST.VIS_DIR = ""
+    cfg.TEST.GATE_STATS = False
+    cfg.TEST.GATE_STATS_DIR = ""
+    cfg.TEST.BEST_CHECKPOINTER = True
+    cfg.TEST.BEST_METRIC = "sem_seg/mIoU"
+    cfg.TEST.BEST_MODE = "max"

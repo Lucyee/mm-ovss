@@ -1,0 +1,13 @@
+mode  dataset                         output_dir                                              mIoU     fwIoU    mACC     pACC     note
+----  ------------------------------  ------------------------------------------------------  -------  -------  -------  -------  ----
+rgbt  fmb_test_sem_seg                outputs/eval_14999/rgbt/fmb_test_sem_seg                63.0211  84.7803  72.7775  91.3881
+rgbt  freiburg_thermal_day_sem_seg    outputs/eval_14999/rgbt/freiburg_thermal_day_sem_seg    44.1201  64.4559  54.3869  78.4632
+rgbt  freiburg_thermal_night_sem_seg  outputs/eval_14999/rgbt/freiburg_thermal_night_sem_seg  25.0479  41.9951  43.2112  57.8663
+rgbt  freiburg_thermal_test_sem_seg   outputs/eval_14999/rgbt/freiburg_thermal_test_sem_seg   34.3974  51.876   49.7329  68.1647
+rgbt  kp_test_day_sem_seg             outputs/eval_14999/rgbt/kp_test_day_sem_seg             51.956   88.8841  58.4451  92.8626
+rgbt  kp_test_night_sem_seg           outputs/eval_14999/rgbt/kp_test_night_sem_seg           56.4702  87.6347  62.4445  92.3331
+rgbt  kp_test_sem_seg                 outputs/eval_14999/rgbt/kp_test_sem_seg                 52.3389  88.3318  58.3832  92.6452
+rgbt  mcubes_test_sem_seg             outputs/eval_14999/rgbt/mcubes_test_sem_seg             27.133   43.3632  42.3569  58.2589
+rgbt  mfnet_test_day_sem_seg          outputs/eval_14999/rgbt/mfnet_test_day_sem_seg          23.3167  47.4239  48.0228  50.8602
+rgbt  mfnet_test_night_sem_seg        outputs/eval_14999/rgbt/mfnet_test_night_sem_seg        28.2196  41.7395  58.5366  46.1659
+rgbt  mfnet_test_sem_seg              outputs/eval_14999/rgbt/mfnet_test_sem_seg              28.0262  42.0026  60.4999  47.2561

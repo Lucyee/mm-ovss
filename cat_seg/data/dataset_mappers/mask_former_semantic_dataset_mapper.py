@@ -95,6 +95,35 @@ class MaskFormerSemanticDatasetMapper:
         }
         return ret
 
+    def _read_sem_seg(self, dataset_dict):
+        sem_seg = np.asarray(utils.read_image(dataset_dict["sem_seg_file_name"]))
+        color_to_id = dataset_dict.get("sem_seg_color_to_id")
+        used_color_map = False
+        if sem_seg.ndim == 3:
+            if color_to_id:
+                converted = np.full(sem_seg.shape[:2], self.ignore_label, dtype=np.int64)
+                for color, class_id in color_to_id.items():
+                    rgb = np.asarray([int(v) for v in color.split(",")], dtype=sem_seg.dtype)
+                    converted[np.all(sem_seg[:, :, :3] == rgb, axis=-1)] = int(class_id)
+                sem_seg = converted
+                used_color_map = True
+            else:
+                channel = int(dataset_dict.get("sem_seg_channel", 0))
+                sem_seg = sem_seg[:, :, channel]
+        sem_seg = sem_seg.astype(np.int64)
+        id_map = dataset_dict.get("sem_seg_id_map")
+        if id_map and not used_color_map:
+            default_id = int(dataset_dict.get("sem_seg_id_map_default", self.ignore_label))
+            converted = np.full(sem_seg.shape, default_id, dtype=np.int64)
+            for raw_id, train_id in id_map.items():
+                converted[sem_seg == int(raw_id)] = int(train_id)
+            sem_seg = converted
+        elif dataset_dict.get("label_shift"):
+            valid = sem_seg != self.ignore_label
+            sem_seg[valid] = sem_seg[valid] + int(dataset_dict["label_shift"])
+            sem_seg[sem_seg < 0] = self.ignore_label
+        return sem_seg
+
     def __call__(self, dataset_dict):
         """
         Args:
@@ -111,7 +140,8 @@ class MaskFormerSemanticDatasetMapper:
 
         if "sem_seg_file_name" in dataset_dict:
             # PyTorch transformation not implemented for uint16, so converting it to double first
-            sem_seg_gt = utils.read_image(dataset_dict.pop("sem_seg_file_name")).astype("double")
+            sem_seg_gt = self._read_sem_seg(dataset_dict).astype("double")
+            dataset_dict.pop("sem_seg_file_name")
         else:
             sem_seg_gt = None
 

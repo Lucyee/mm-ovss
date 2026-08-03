@@ -1,0 +1,31 @@
+input_root: qwen_label/fmb_train_thermal_qwen25vl7b
+output_root: qwen_label/fmb_train_thermal_qwen25vl7b_recalibrated_v1
+files_written: 1220
+region_groups: background=12315, foreground=3042
+
+class_id  class_name     regions  tokens  rel_before  rel_after  util_before  util_after  conf_before  conf_after  rel_util_before  rel_util_after
+--------  -------------  -------  ------  ----------  ---------  -----------  ----------  -----------  ----------  ---------------  --------------
+0         road           1564     94996   0.5712      0.5426     0.4492       0.1225      0.5898       0.2453      0.3055           0.0789
+1         sidewalk       1264     10693   0.5560      0.5282     0.4294       0.1325      0.5813       0.3397      0.2825           0.0818
+2         building       2797     105037  0.6260      0.5947     0.4869       0.1324      0.6510       0.2606      0.3429           0.0882
+3         traffic light  130      604     0.5613      0.5332     0.3907       0.1581      0.6127       0.4205      0.2602           0.0991
+4         traffic sign   229      1568    0.5724      0.5438     0.3567       0.1505      0.5948       0.3973      0.2439           0.0973
+5         vegetation     2901     168570  0.5459      0.5186     0.4076       0.1232      0.5679       0.2170      0.2676           0.0763
+6         sky            1633     252446  0.5218      0.4697     0.4072       0.0283      0.5465       0.1283      0.2722           0.0169
+7         person         449      1877    0.5603      0.5603     0.4290       0.5274      0.5865       0.6158      0.2787           0.3413
+8         car            2256     35925   0.5982      0.5982     0.4731       0.5288      0.6195       0.6195      0.3298           0.3675
+9         truck          163      2557    0.5617      0.5617     0.4846       0.5344      0.5739       0.5739      0.3417           0.3756
+10        bus            126      2325    0.6010      0.6010     0.4475       0.5010      0.6186       0.6186      0.3209           0.3586
+11        motorcycle     45       299     0.6070      0.6070     0.4691       0.5289      0.6224       0.6224      0.3148           0.3537
+12        bicycle        3        8       0.5625      0.5625     0.3750       0.4125      0.6000       0.6000      0.2344           0.2531
+13        pole           1797     9075    0.5042      0.4790     0.3417       0.1407      0.5466       0.3826      0.2147           0.0825
+
+top_after_rel_util
+ 9 truck: rel_util=0.3756 rel=0.5617 util=0.5344 conf=0.5739 tokens=2557
+ 8 car: rel_util=0.3675 rel=0.5982 util=0.5288 conf=0.6195 tokens=35925
+10 bus: rel_util=0.3586 rel=0.6010 util=0.5010 conf=0.6186 tokens=2325
+11 motorcycle: rel_util=0.3537 rel=0.6070 util=0.5289 conf=0.6224 tokens=299
+ 7 person: rel_util=0.3413 rel=0.5603 util=0.5274 conf=0.6158 tokens=1877
+12 bicycle: rel_util=0.2531 rel=0.5625 util=0.4125 conf=0.6000 tokens=8
+ 3 traffic light: rel_util=0.0991 rel=0.5332 util=0.1581 conf=0.4205 tokens=604
+ 4 traffic sign: rel_util=0.0973 rel=0.5438 util=0.1505 conf=0.3973 tokens=1568

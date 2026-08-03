@@ -555,6 +555,78 @@ class Up(nn.Module):
         return self.conv(x)
 
 
+class SelectiveFusion(nn.Module):
+    def __init__(self, prompt_channel=1, text_dim=512, hidden_dim=128, zero_init=True):
+        super().__init__()
+        self.q_head = nn.Sequential(
+            nn.Conv2d(3, hidden_dim, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_dim, 1, kernel_size=1),
+        )
+        self.text_proj = nn.Sequential(
+            nn.Linear(text_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+        )
+        self.utility_mlp = nn.Sequential(
+            nn.Linear(hidden_dim + 3, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.residual_head = nn.Sequential(
+            nn.Conv2d(prompt_channel * 3, hidden_dim, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_dim, prompt_channel, kernel_size=1),
+        )
+        if zero_init:
+            nn.init.zeros_(self.residual_head[-1].weight)
+            nn.init.zeros_(self.residual_head[-1].bias)
+
+    def forward(self, corr_rgb, corr_x, text_feats):
+        s_rgb = corr_rgb.mean(dim=1)
+        s_x = corr_x.mean(dim=1)
+        probs_x = torch.softmax(s_x, dim=1)
+        entropy = -(probs_x * torch.log(probs_x.clamp_min(1e-6))).sum(dim=1, keepdim=True)
+        q_input = torch.cat(
+            [
+                s_x.max(dim=1, keepdim=True)[0],
+                (s_x - s_rgb).abs().mean(dim=1, keepdim=True),
+                entropy,
+            ],
+            dim=1,
+        )
+        q = torch.sigmoid(self.q_head(q_input))
+
+        text_context = text_feats.mean(dim=-2)
+        text_context = text_context / text_context.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        text_context = self.text_proj(text_context)
+        b, t, c = text_context.shape
+        h, w = s_rgb.shape[-2:]
+        cost_terms = torch.stack([s_rgb, s_x, s_x - s_rgb], dim=-1)
+        text_context = text_context[:, :, None, None, :].expand(b, t, h, w, c)
+        utility_input = torch.cat([cost_terms, text_context], dim=-1)
+        u = torch.sigmoid(self.utility_mlp(utility_input).squeeze(-1))
+
+        gate = q * u
+        delta_input = rearrange(
+            torch.cat([corr_rgb, corr_x, corr_x - corr_rgb], dim=1),
+            "B P T H W -> (B T) P H W",
+        )
+        delta = self.residual_head(delta_input)
+        delta = rearrange(delta, "(B T) P H W -> B P T H W", B=corr_rgb.shape[0], T=corr_rgb.shape[2])
+        fused = corr_rgb + gate[:, None] * delta
+        trial = corr_rgb + delta
+        return fused, {
+            "q": q,
+            "u": u,
+            "g": gate,
+            "s_rgb": s_rgb,
+            "s_x": s_x,
+            "delta": delta,
+            "corr_rgb": corr_rgb,
+            "corr_trial": trial,
+        }
+
+
 class Aggregator(nn.Module):
     def __init__(self, 
         text_guidance_dim=512,
@@ -573,6 +645,9 @@ class Aggregator(nn.Module):
         attention_type='linear',
         prompt_channel=1,
         pad_len=256,
+        tbf_enabled=False,
+        think_hidden_dim=128,
+        fusion_zero_init=True,
     ) -> None:
         """
         Cost Aggregation Model for CAT-Seg
@@ -634,6 +709,13 @@ class Aggregator(nn.Module):
         self.head = nn.Conv2d(decoder_dims[1], 1, kernel_size=3, stride=1, padding=1)
 
         self.pad_len = pad_len
+        self.tbf_enabled = tbf_enabled
+        self.selective_fusion = SelectiveFusion(
+            prompt_channel=prompt_channel,
+            text_dim=text_guidance_dim,
+            hidden_dim=think_hidden_dim,
+            zero_init=fusion_zero_init,
+        ) if tbf_enabled else None
 
     def feature_map(self, img_feats, text_feats):
         # concatenated feature volume for feature aggregation baselines
@@ -680,45 +762,73 @@ class Aggregator(nn.Module):
         corr_embed = rearrange(corr_embed, '(B T) () H W -> B T H W', B=B)
         return corr_embed
     
-    def forward(self, img_feats, text_feats, appearance_guidance):
+    def _project_guidance(self, appearance_guidance):
+        projected_guidance, projected_text_guidance, projected_decoder_guidance = None, None, [None, None]
+        if self.guidance_projection is not None:
+            projected_guidance = self.guidance_projection(appearance_guidance[0])
+        if self.decoder_guidance_projection is not None:
+            projected_decoder_guidance = [proj(g) for proj, g in zip(self.decoder_guidance_projection, appearance_guidance[1:])]
+        return projected_guidance, projected_decoder_guidance
+
+    def _decode_corr(self, corr, text_feats, appearance_guidance):
+        corr_embed = self.corr_embed(corr)
+        projected_guidance, projected_decoder_guidance = self._project_guidance(appearance_guidance)
+
+        projected_text_guidance = None
+        if self.text_guidance_projection is not None:
+            text_guidance = text_feats.mean(dim=-2)
+            text_guidance = text_guidance / text_guidance.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            projected_text_guidance = self.text_guidance_projection(text_guidance)
+
+        for layer in self.layers:
+            corr_embed = layer(corr_embed, projected_guidance, projected_text_guidance)
+
+        return self.conv_decoder(corr_embed, projected_decoder_guidance)
+
+    def _select_classes(self, img_feats, text_feats, corr):
+        classes = None
+        orig_classes = text_feats.size(1)
+        if self.pad_len > 0 and text_feats.size(1) > self.pad_len:
+            avg = corr.permute(0, 2, 1, 3, 4).flatten(-3).max(dim=-1)[0] 
+            classes = avg.topk(self.pad_len, dim=-1, sorted=False)[1]
+            th_text = F.normalize(text_feats, dim=-1)
+            th_text = torch.gather(th_text, dim=1, index=classes[..., None, None].expand(-1, -1, th_text.size(-2), th_text.size(-1)))
+            img_feats = F.normalize(img_feats, dim=1) # B C H W
+            text_feats = th_text
+            corr = torch.einsum('bchw, btpc -> bpthw', img_feats, th_text)
+        return img_feats, text_feats, corr, classes, orig_classes
+
+    def _scatter_classes(self, logit, classes, orig_classes):
+        if classes is not None:
+            out = torch.full((logit.size(0), orig_classes, logit.size(2), logit.size(3)), -100., device=logit.device)
+            out.scatter_(dim=1, index=classes[..., None, None].expand(-1, -1, logit.size(-2), logit.size(-1)), src=logit)
+            logit = out
+        return logit
+
+    def forward(self, img_feats, text_feats, appearance_guidance, x_img_feats=None, return_aux=False):
         """
         Arguments:
             img_feats: (B, C, H, W)
             text_feats: (B, T, P, C)
             apperance_guidance: tuple of (B, C, H, W)
         """
-        classes = None
-
         corr = self.correlation(img_feats, text_feats)
-        if self.pad_len > 0 and text_feats.size(1) > self.pad_len:
-            avg = corr.permute(0, 2, 1, 3, 4).flatten(-3).max(dim=-1)[0] 
-            classes = avg.topk(self.pad_len, dim=-1, sorted=False)[1]
-            th_text = F.normalize(text_feats, dim=-1)
-            th_text = torch.gather(th_text, dim=1, index=classes[..., None, None].expand(-1, -1, th_text.size(-2), th_text.size(-1)))
-            orig_clases = text_feats.size(1)
-            img_feats = F.normalize(img_feats, dim=1) # B C H W
-            text_feats = th_text
-            corr = torch.einsum('bchw, btpc -> bpthw', img_feats, th_text)
-        #corr = self.feature_map(img_feats, text_feats)
-        corr_embed = self.corr_embed(corr)
+        img_feats, text_feats, corr, classes, orig_classes = self._select_classes(img_feats, text_feats, corr)
 
-        projected_guidance, projected_text_guidance, projected_decoder_guidance = None, None, [None, None]
-        if self.guidance_projection is not None:
-            projected_guidance = self.guidance_projection(appearance_guidance[0])
-        if self.decoder_guidance_projection is not None:
-            projected_decoder_guidance = [proj(g) for proj, g in zip(self.decoder_guidance_projection, appearance_guidance[1:])]
+        aux = {}
+        decode_corr = corr
+        if self.selective_fusion is not None and x_img_feats is not None:
+            x_corr = self.correlation(x_img_feats, text_feats)
+            decode_corr, aux = self.selective_fusion(corr, x_corr, text_feats)
 
-        if self.text_guidance_projection is not None:
-            text_feats = text_feats.mean(dim=-2)
-            text_feats = text_feats / text_feats.norm(dim=-1, keepdim=True)
-            projected_text_guidance = self.text_guidance_projection(text_feats)
+        logit = self._decode_corr(decode_corr, text_feats, appearance_guidance)
+        logit = self._scatter_classes(logit, classes, orig_classes)
 
-        for layer in self.layers:
-            corr_embed = layer(corr_embed, projected_guidance, projected_text_guidance)
-
-        logit = self.conv_decoder(corr_embed, projected_decoder_guidance)
-        if classes is not None:
-            out = torch.full((logit.size(0), orig_clases, logit.size(2), logit.size(3)), -100., device=logit.device)
-            out.scatter_(dim=1, index=classes[..., None, None].expand(-1, -1, logit.size(-2), logit.size(-1)), src=logit)
-            logit = out
+        if return_aux and aux:
+            with torch.no_grad():
+                pred_rgb = self._decode_corr(aux["corr_rgb"].detach(), text_feats.detach(), appearance_guidance)
+                pred_trial = self._decode_corr(aux["corr_trial"].detach(), text_feats.detach(), appearance_guidance)
+                aux["pred_rgb"] = self._scatter_classes(pred_rgb, classes, orig_classes)
+                aux["pred_trial"] = self._scatter_classes(pred_trial, classes, orig_classes)
+            return logit, aux
         return logit

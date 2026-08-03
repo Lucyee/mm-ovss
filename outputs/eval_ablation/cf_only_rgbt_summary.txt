@@ -1,0 +1,13 @@
+mode  dataset                         mIoU     fwIoU    mACC     pACC     note
+----  ------------------------------  -------  -------  -------  -------  ----
+rgbt  fmb_test_sem_seg                64.8392  85.1556  73.5004  91.6324
+rgbt  freiburg_thermal_day_sem_seg    39.4521  60.8589  47.7827  76.1571
+rgbt  freiburg_thermal_night_sem_seg  21.9749  41.2114  35.1291  57.9568
+rgbt  freiburg_thermal_test_sem_seg   30.8399  49.8793  42.5234  67.057
+rgbt  kp_test_day_sem_seg             53.2522  90.671   57.7466  94.3797
+rgbt  kp_test_night_sem_seg           51.8901  88.1317  55.542   92.9465
+rgbt  kp_test_sem_seg                 52.559   89.5931  56.7563  93.7913
+rgbt  mcubes_test_sem_seg             18.9534  29.29    31.4443  45.9573
+rgbt  mfnet_test_day_sem_seg          30.1939  63.3519  51.5087  66.4678
+rgbt  mfnet_test_night_sem_seg        33.6076  32.6932  60.0241  50.4088
+rgbt  mfnet_test_sem_seg              31.5495  39.5464  60.6403  54.1384

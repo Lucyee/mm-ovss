@@ -1,0 +1,30 @@
+_BASE_: vitl_336.yaml
+MODEL:
+  TBF_ENABLED: True
+  X_MODALITY: "thermal"
+  X_ADAPTER_DIM: 128
+  THINK_HIDDEN_DIM: 128
+  FUSION_ZERO_INIT: True
+  SEM_SEG_HEAD:
+    TRAIN_CLASS_JSON: "datasets/FMB.json"
+    TEST_CLASS_JSON: "datasets/FMB.json"
+LOSS:
+  LAMBDA_REL: 0.3
+  LAMBDA_UTIL: 0.3
+  LAMBDA_CF_MAX: 0.2
+  CF_WARMUP_EPOCHS: 5
+  CF_TEMPERATURE: 0.5
+DATASETS:
+  TRAIN: ("fmb_train_sem_seg",)
+  TEST: ("fmb_test_sem_seg",)
+  QWEN_POLICY_ROOT: "qwen_label/fmb_train_thermal_qwen25vl7b"
+SOLVER:
+  MAX_ITER: 40000
+  CHECKPOINT_PERIOD: 2500
+INPUT:
+  DATASET_MAPPER_NAME: "rgbx_semantic"
+  MODALITY: "rgb_thermal"
+  COLOR_AUG_SSD: False
+TEST:
+  EVAL_PERIOD: 2500
+  MAX_SAMPLES: 0

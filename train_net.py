@@ -4,24 +4,22 @@ MaskFormer Training Script.
 
 This script is a simplified version of the training script in detectron2/tools.
 """
-
-
 import copy
 import itertools
 import logging
+import math
 import os
-
-os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6,7"
-from collections import OrderedDict
+from collections import defaultdict, OrderedDict
 from typing import Any, Dict, List, Set
 
 import torch
 
+os.environ["DETECTRON2_DATASETS"] = "/data/LuxiLi"
 import detectron2.utils.comm as comm
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.data import MetadataCatalog, build_detection_train_loader, build_detection_test_loader
-from detectron2.engine import DefaultTrainer, default_argument_parser, default_setup, launch
+from detectron2.data import MetadataCatalog, build_detection_test_loader, build_detection_train_loader
+from detectron2.engine import DefaultTrainer, default_argument_parser, default_setup, hooks, launch
 from detectron2.evaluation import CityscapesInstanceEvaluator, CityscapesSemSegEvaluator, \
     COCOEvaluator, COCOPanopticEvaluator, DatasetEvaluators, SemSegEvaluator, verify_results, \
     DatasetEvaluator
@@ -32,11 +30,10 @@ from detectron2.utils.logger import setup_logger
 
 from detectron2.utils.file_io import PathManager
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 import glob
 
 import pycocotools.mask as mask_util
-os.environ["DETECTRON2_DATASETS"] = "/data/LuxiLi"
 
 from detectron2.data import DatasetCatalog, MetadataCatalog
 from detectron2.utils.comm import all_gather, is_main_process, synchronize
@@ -76,45 +73,318 @@ class VOCbEvaluator(SemSegEvaluator):
             self._predictions.extend(self.encode_json_sem_seg(pred, input["file_name"]))
 
 
-class DeliverSemSegEvaluator(SemSegEvaluator):
-    """
-    DELIVER labels are 1-based on disk, while the model predicts 0-based ids.
-    Some DELIVER semantic masks also have a different resolution from RGB images,
-    so resize predictions to the GT mask size before computing the confusion matrix.
-    """
+class RGBXSemSegEvaluator(SemSegEvaluator):
+    def __init__(self, *args, vis_samples=0, vis_dir="", gate_stats=False, gate_stats_dir="", **kwargs):
+        super().__init__(*args, **kwargs)
+        dataset_name = args[0] if args else kwargs.get("dataset_name")
+        self._rgbx_metadata = MetadataCatalog.get(dataset_name) if dataset_name else None
+        self._dataset_records_by_file = {}
+        if dataset_name:
+            try:
+                self._dataset_records_by_file = {
+                    record.get("file_name"): record for record in DatasetCatalog.get(dataset_name)
+                }
+            except Exception:
+                self._dataset_records_by_file = {}
+        self._vis_samples = int(vis_samples)
+        self._vis_count = 0
+        output_dir = kwargs.get("output_dir")
+        self._vis_dir = vis_dir or (os.path.join(output_dir, "visualizations") if output_dir else "")
+        self._gate_stats = bool(gate_stats)
+        self._gate_stats_dir = gate_stats_dir or output_dir
+        self._gate_values = {"q": [], "g_all": [], "g_gt": []}
+        self._gate_class_values = defaultdict(lambda: {"q": [], "u": [], "g": []})
+
+    def _read_mapped_gt(self, input):
+        record = self._dataset_records_by_file.get(input.get("file_name"), {})
+        sem_seg_file_name = (
+            input.get("sem_seg_file_name")
+            or record.get("sem_seg_file_name")
+            or self.input_file_to_gt_file[input["file_name"]]
+        )
+        with PathManager.open(sem_seg_file_name, "rb") as f:
+            gt = np.array(Image.open(f))
+        color_to_id = input.get("sem_seg_color_to_id") or record.get("sem_seg_color_to_id")
+        used_color_map = False
+        if gt.ndim == 3:
+            if color_to_id:
+                converted = np.full(gt.shape[:2], self._ignore_label, dtype=np.int64)
+                for color, class_id in color_to_id.items():
+                    rgb = np.asarray([int(v) for v in color.split(",")], dtype=gt.dtype)
+                    converted[np.all(gt[:, :, :3] == rgb, axis=-1)] = int(class_id)
+                gt = converted
+                used_color_map = True
+            else:
+                channel = int(input.get("sem_seg_channel", record.get("sem_seg_channel", 0)))
+                gt = gt[:, :, channel]
+        gt = gt.astype(np.int64)
+        id_map = input.get("sem_seg_id_map") or record.get("sem_seg_id_map")
+        if id_map and not used_color_map:
+            default_id = int(input.get("sem_seg_id_map_default", record.get("sem_seg_id_map_default", self._ignore_label)))
+            converted = np.full(gt.shape, default_id, dtype=np.int64)
+            for raw_id, train_id in id_map.items():
+                converted[gt == int(raw_id)] = int(train_id)
+            gt = converted
+        else:
+            label_shift = input.get("label_shift", record.get("label_shift"))
+            if label_shift is not None:
+                valid = gt != self._ignore_label
+                gt[valid] = gt[valid] + int(label_shift)
+                gt[gt < 0] = self._ignore_label
+        return gt
+
+    def _palette(self):
+        colors = getattr(self._rgbx_metadata, "stuff_colors", None) if self._rgbx_metadata is not None else None
+        if not colors:
+            colors = [[(37 * i) % 256, (17 * i + 97) % 256, (29 * i + 53) % 256] for i in range(self._num_classes)]
+        palette = np.zeros((self._num_classes + 1, 3), dtype=np.uint8)
+        palette[: self._num_classes] = np.asarray(colors[: self._num_classes], dtype=np.uint8)
+        return palette
+
+    def _colorize(self, label):
+        safe = label.copy()
+        safe[(safe < 0) | (safe >= self._num_classes)] = self._num_classes
+        return self._palette()[safe]
+
+    def _overlay(self, rgb, label, alpha=0.55):
+        base = np.asarray(rgb).astype(np.float32)
+        safe = label.copy()
+        valid = (safe >= 0) & (safe < self._num_classes)
+        colors = self._palette()[np.where(valid, safe, self._num_classes)].astype(np.float32)
+        out = base.copy()
+        out[valid] = (1.0 - alpha) * base[valid] + alpha * colors[valid]
+        return Image.fromarray(out.clip(0, 255).astype(np.uint8))
+
+    @staticmethod
+    def _read_rgb(path, size=None):
+        with PathManager.open(path, "rb") as f:
+            image = Image.open(f).convert("RGB")
+        if size is not None and image.size != size:
+            image = image.resize(size, Image.BILINEAR)
+        return image
+
+    @staticmethod
+    def _panel(image, title):
+        title_h = 24
+        panel = Image.new("RGB", (image.width, image.height + title_h), (255, 255, 255))
+        panel.paste(image, (0, title_h))
+        draw = ImageDraw.Draw(panel)
+        draw.text((6, 5), title, fill=(0, 0, 0))
+        return panel
+
+    def _legend(self, height):
+        names = getattr(self._rgbx_metadata, "stuff_classes", None) if self._rgbx_metadata is not None else None
+        names = names or [f"class_{idx}" for idx in range(self._num_classes)]
+        row_h = 18
+        width = 220
+        legend = Image.new("RGB", (width, max(height, row_h * len(names) + 28)), (255, 255, 255))
+        draw = ImageDraw.Draw(legend)
+        draw.text((6, 5), "Legend", fill=(0, 0, 0))
+        palette = self._palette()
+        for idx, name in enumerate(names):
+            y = 26 + idx * row_h
+            if y + row_h > legend.height:
+                break
+            color = tuple(int(v) for v in palette[idx])
+            draw.rectangle([6, y + 3, 18, y + 15], fill=color)
+            draw.text((24, y + 2), f"{idx}: {name}", fill=(0, 0, 0))
+        return legend
+
+    def _save_visualization(self, input, pred, gt):
+        if self._vis_samples <= 0 or self._vis_count >= self._vis_samples or not self._vis_dir:
+            return
+        if not is_main_process():
+            return
+        os.makedirs(self._vis_dir, exist_ok=True)
+
+        h, w = pred.shape
+        size = (w, h)
+        rgb = self._read_rgb(input["file_name"], size)
+
+        panels = [self._panel(rgb, "RGB")]
+        x_path = input.get("thermal_file_name")
+        if x_path:
+            panels.append(self._panel(self._read_rgb(x_path, size), "X"))
+
+        gt_vis = self._overlay(rgb, gt)
+        pred_vis = self._overlay(rgb, pred)
+        panels.extend([self._panel(gt_vis, "GT overlay"), self._panel(pred_vis, "Pred overlay")])
+
+        panels.append(self._legend(max(p.height for p in panels)))
+
+        canvas = Image.new("RGB", (sum(p.width for p in panels), max(p.height for p in panels)), (255, 255, 255))
+        x0 = 0
+        for panel in panels:
+            canvas.paste(panel, (x0, 0))
+            x0 += panel.width
+
+        image_id = str(input.get("image_id") or os.path.splitext(os.path.basename(input["file_name"]))[0])
+        out_path = os.path.join(self._vis_dir, f"{self._vis_count:04d}_{image_id}.png")
+        canvas.save(out_path)
+        self._vis_count += 1
+
+    @staticmethod
+    def _resize_label_nearest(label, size):
+        image = Image.fromarray(label.astype(np.int32), mode="I")
+        image = image.resize((size[1], size[0]), Image.NEAREST)
+        return np.asarray(image, dtype=np.int64)
+
+    def _update_gate_stats(self, output, gt):
+        if not self._gate_stats or "gate_stats" not in output:
+            return
+        stats = output["gate_stats"]
+        if not all(key in stats for key in ("q", "u", "g")):
+            return
+        q = stats["q"].detach().cpu().float().numpy()
+        u = stats["u"].detach().cpu().float().numpy()
+        g = stats["g"].detach().cpu().float().numpy()
+        if q.ndim == 3 and q.shape[0] == 1:
+            q = q[0]
+        if q.ndim != 2 or u.ndim != 3 or g.ndim != 3:
+            return
+
+        token_gt = self._resize_label_nearest(gt, q.shape)
+        valid = (token_gt >= 0) & (token_gt < self._num_classes)
+
+        self._gate_values["q"].append(q.reshape(-1))
+        self._gate_values["g_all"].append(g.reshape(-1))
+        if valid.any():
+            rows, cols = np.where(valid)
+            cls = token_gt[rows, cols]
+            self._gate_values["g_gt"].append(g[cls, rows, cols])
+            for class_id in np.unique(cls):
+                mask = valid & (token_gt == class_id)
+                class_id = int(class_id)
+                self._gate_class_values[class_id]["q"].append(q[mask])
+                self._gate_class_values[class_id]["u"].append(u[class_id][mask])
+                self._gate_class_values[class_id]["g"].append(g[class_id][mask])
+
+    @staticmethod
+    def _stats(values):
+        if not values:
+            return {"count": 0, "mean": None, "p50": None, "p90": None}
+        values = np.concatenate([np.asarray(v).reshape(-1) for v in values])
+        if values.size == 0:
+            return {"count": 0, "mean": None, "p50": None, "p90": None}
+        return {
+            "count": int(values.size),
+            "mean": float(values.mean()),
+            "p50": float(np.percentile(values, 50)),
+            "p90": float(np.percentile(values, 90)),
+        }
+
+    @staticmethod
+    def _fmt(value):
+        return "" if value is None else f"{value:.6f}"
+
+    def _write_gate_stats(self):
+        if not self._gate_stats or not self._gate_stats_dir or not is_main_process():
+            return
+        os.makedirs(self._gate_stats_dir, exist_ok=True)
+        names = getattr(self._rgbx_metadata, "stuff_classes", None) if self._rgbx_metadata is not None else None
+        names = names or [f"class_{idx}" for idx in range(self._num_classes)]
+
+        overall = {
+            "q": self._stats(self._gate_values["q"]),
+            "g_all": self._stats(self._gate_values["g_all"]),
+            "g_gt": self._stats(self._gate_values["g_gt"]),
+        }
+        per_class = []
+        for class_id in range(self._num_classes):
+            values = self._gate_class_values.get(class_id, {})
+            q_stats = self._stats(values.get("q", []))
+            u_stats = self._stats(values.get("u", []))
+            g_stats = self._stats(values.get("g", []))
+            per_class.append({
+                "class_id": class_id,
+                "class_name": names[class_id] if class_id < len(names) else f"class_{class_id}",
+                "token_count": g_stats["count"],
+                "q_mean": q_stats["mean"],
+                "u_gt_mean": u_stats["mean"],
+                "g_gt_mean": g_stats["mean"],
+                "g_gt_p50": g_stats["p50"],
+                "g_gt_p90": g_stats["p90"],
+            })
+
+        payload = {"overall": overall, "per_class": per_class}
+        with open(os.path.join(self._gate_stats_dir, "gate_stats.json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+
+        header = ["class_id", "class_name", "token_count", "q_mean", "u_gt_mean", "g_gt_mean", "g_gt_p50", "g_gt_p90"]
+        rows = []
+        for item in per_class:
+            rows.append([
+                item["class_id"],
+                item["class_name"],
+                item["token_count"],
+                self._fmt(item["q_mean"]),
+                self._fmt(item["u_gt_mean"]),
+                self._fmt(item["g_gt_mean"]),
+                self._fmt(item["g_gt_p50"]),
+                self._fmt(item["g_gt_p90"]),
+            ])
+        widths = [len(x) for x in header]
+        for row in rows:
+            for idx, value in enumerate(row):
+                widths[idx] = max(widths[idx], len(str(value)))
+        with open(os.path.join(self._gate_stats_dir, "gate_stats.txt"), "w", encoding="utf-8") as f:
+            f.write("overall\n")
+            for key, stats in overall.items():
+                f.write(
+                    f"{key}: count={stats['count']} mean={self._fmt(stats['mean'])} "
+                    f"p50={self._fmt(stats['p50'])} p90={self._fmt(stats['p90'])}\n"
+                )
+            f.write("\nper_class\n")
+            f.write("  ".join(str(value).ljust(widths[idx]) for idx, value in enumerate(header)).rstrip() + "\n")
+            f.write("  ".join("-" * width for width in widths).rstrip() + "\n")
+            for row in rows:
+                f.write("  ".join(str(value).ljust(widths[idx]) for idx, value in enumerate(row)).rstrip() + "\n")
+
+    def _gather_gate_stats(self):
+        if not self._gate_stats or not getattr(self, "_distributed", False):
+            return
+        synchronize()
+        class_values = {
+            int(class_id): {
+                "q": values.get("q", []),
+                "u": values.get("u", []),
+                "g": values.get("g", []),
+            }
+            for class_id, values in self._gate_class_values.items()
+        }
+        gathered_values = all_gather(self._gate_values)
+        gathered_class_values = all_gather(class_values)
+        if not is_main_process():
+            return
+
+        merged_values = {"q": [], "g_all": [], "g_gt": []}
+        for shard in gathered_values:
+            for key in merged_values:
+                merged_values[key].extend(shard.get(key, []))
+
+        merged_class_values = defaultdict(lambda: {"q": [], "u": [], "g": []})
+        for shard in gathered_class_values:
+            for class_id, values in shard.items():
+                class_id = int(class_id)
+                for key in ("q", "u", "g"):
+                    merged_class_values[class_id][key].extend(values.get(key, []))
+
+        self._gate_values = merged_values
+        self._gate_class_values = merged_class_values
+
     def process(self, inputs, outputs):
         for input, output in zip(inputs, outputs):
-            output = output["sem_seg"].argmax(dim=0).to(self._cpu_device)
-            pred = np.array(output, dtype=np.int64)
-            with PathManager.open(self.input_file_to_gt_file[input["file_name"]], "rb") as f:
-                gt = np.array(Image.open(f), dtype=np.int64)
-            if gt.ndim == 3:
-                gt = gt[:, :, 0]
-            target_h = input.get("height", pred.shape[0])
-            target_w = input.get("width", pred.shape[1])
-            if gt.shape != (target_h, target_w):
-                gt = np.array(
-                    Image.fromarray(gt.astype(np.uint8)).resize(
-                        (target_w, target_h),
-                        resample=Image.NEAREST,
-                    ),
-                    dtype=np.int64,
-                )
+            output_dict = output
+            output = output_dict["sem_seg"].argmax(dim=0).to(self._cpu_device)
+            pred = output.numpy().astype(np.int64, copy=False)
+            gt = self._read_mapped_gt(input)
+            self._save_visualization(input, pred, gt)
+            self._update_gate_stats(output_dict, gt)
 
-            valid = gt != self._ignore_label
-            gt[valid] -= 1
-            gt[gt < 0] = self._ignore_label
-
-            if pred.shape != gt.shape:
-                pred = np.array(
-                    Image.fromarray(pred.astype(np.uint8)).resize(
-                        (gt.shape[1], gt.shape[0]),
-                        resample=Image.NEAREST,
-                    ),
-                    dtype=np.int64,
-                )
-
-            gt[gt == self._ignore_label] = self._num_classes
+            valid_gt = (gt >= 0) & (gt < self._num_classes)
+            gt = np.where(valid_gt, gt, self._num_classes)
+            valid_pred = (pred >= 0) & (pred < self._num_classes)
+            pred = np.where(valid_pred, pred, self._num_classes)
 
             self._conf_matrix += np.bincount(
                 (self._num_classes + 1) * pred.reshape(-1) + gt.reshape(-1),
@@ -123,23 +393,107 @@ class DeliverSemSegEvaluator(SemSegEvaluator):
 
             self._predictions.extend(self.encode_json_sem_seg(pred, input["file_name"]))
 
+    def evaluate(self):
+        results = super().evaluate()
+        self._gather_gate_stats()
+        self._write_gate_stats()
+        return results
+
+
+class BestMetricCheckpointer(hooks.HookBase):
+    def __init__(self, eval_period, checkpointer, metric_name, mode="max", output_dir="", file_prefix="model_best"):
+        self._eval_period = int(eval_period)
+        self._checkpointer = checkpointer
+        self._metric_name = metric_name
+        self._mode = mode
+        self._output_dir = output_dir
+        self._file_prefix = file_prefix
+        self._best_metric = None
+        self._best_iter = None
+
+    def _is_better(self, value):
+        if self._best_metric is None:
+            return True
+        if self._mode == "min":
+            return value < self._best_metric
+        return value > self._best_metric
+
+    @staticmethod
+    def _metric_value(latest_item):
+        if isinstance(latest_item, (list, tuple)):
+            return latest_item[0]
+        return latest_item
+
+    def _maybe_save_best(self):
+        latest = self.trainer.storage.latest()
+        if self._metric_name not in latest:
+            return
+        value = float(self._metric_value(latest[self._metric_name]))
+        if not math.isfinite(value) or not self._is_better(value):
+            return
+
+        self._best_metric = value
+        self._best_iter = int(self.trainer.iter)
+        if comm.is_main_process():
+            self._checkpointer.save(self._file_prefix)
+            if self._output_dir:
+                os.makedirs(self._output_dir, exist_ok=True)
+                payload = {
+                    "metric": self._metric_name,
+                    "mode": self._mode,
+                    "best_metric": self._best_metric,
+                    "best_iter": self._best_iter,
+                    "checkpoint": f"{self._file_prefix}.pth",
+                }
+                with open(os.path.join(self._output_dir, f"{self._file_prefix}_metrics.json"), "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+
+    def after_step(self):
+        next_iter = self.trainer.iter + 1
+        if self._eval_period > 0 and next_iter % self._eval_period == 0:
+            self._maybe_save_best()
+
+    def after_train(self):
+        self._maybe_save_best()
 
 # MaskFormer
 from cat_seg import (
     DETRPanopticDatasetMapper,
-    DeliverMultimodalSemanticDatasetMapper,
     MaskFormerPanopticDatasetMapper,
     MaskFormerSemanticDatasetMapper,
+    RGBXSemanticDatasetMapper,
     SemanticSegmentorWithTTA,
     add_cat_seg_config,
 )
-from cat_seg.data.datasets.register_deliver import register_deliver
 
 
 class Trainer(DefaultTrainer):
     """
     Extension of the Trainer class adapted to DETR.
     """
+
+    @staticmethod
+    def _needs_mapped_sem_seg_evaluator(dataset_name):
+        try:
+            records = DatasetCatalog.get(dataset_name)
+        except Exception:
+            return False
+        keys = ("sem_seg_id_map", "sem_seg_color_to_id", "label_shift", "sem_seg_channel")
+        return any(any(key in record for key in keys) for record in records[:5])
+
+    def build_hooks(self):
+        trainer_hooks = super().build_hooks()
+        if self.cfg.TEST.BEST_CHECKPOINTER and self.cfg.TEST.EVAL_PERIOD > 0:
+            trainer_hooks.append(
+                BestMetricCheckpointer(
+                    self.cfg.TEST.EVAL_PERIOD,
+                    self.checkpointer,
+                    self.cfg.TEST.BEST_METRIC,
+                    mode=self.cfg.TEST.BEST_MODE,
+                    output_dir=self.cfg.OUTPUT_DIR,
+                )
+            )
+        return trainer_hooks
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name, output_folder=None):
@@ -155,9 +509,26 @@ class Trainer(DefaultTrainer):
         evaluator_list = []
         evaluator_type = MetadataCatalog.get(dataset_name).evaluator_type
         if evaluator_type in ["sem_seg", "ade20k_panoptic_seg"]:
-            evaluator_cls = DeliverSemSegEvaluator if dataset_name.startswith("deliver_") else SemSegEvaluator
+            evaluator_cls = RGBXSemSegEvaluator if (
+                cfg.INPUT.DATASET_MAPPER_NAME == "rgbx_semantic"
+                or cls._needs_mapped_sem_seg_evaluator(dataset_name)
+            ) else SemSegEvaluator
+            evaluator_kwargs = {
+                "distributed": True,
+                "output_dir": output_folder,
+            }
+            if evaluator_cls is RGBXSemSegEvaluator:
+                evaluator_kwargs.update({
+                    "vis_samples": cfg.TEST.VIS_SAMPLES,
+                    "vis_dir": cfg.TEST.VIS_DIR,
+                    "gate_stats": cfg.TEST.GATE_STATS,
+                    "gate_stats_dir": cfg.TEST.GATE_STATS_DIR,
+                })
             evaluator_list.append(
-                evaluator_cls(dataset_name, distributed=True, output_dir=output_folder)
+                evaluator_cls(
+                    dataset_name,
+                    **evaluator_kwargs,
+                )
             )
 
         if evaluator_type == "sem_seg_background":
@@ -206,25 +577,24 @@ class Trainer(DefaultTrainer):
         # Semantic segmentation dataset mapper
         if cfg.INPUT.DATASET_MAPPER_NAME == "mask_former_semantic":
             mapper = MaskFormerSemanticDatasetMapper(cfg, True)
+        elif cfg.INPUT.DATASET_MAPPER_NAME == "rgbx_semantic":
+            mapper = RGBXSemanticDatasetMapper(cfg, True)
         # Panoptic segmentation dataset mapper
         elif cfg.INPUT.DATASET_MAPPER_NAME == "mask_former_panoptic":
             mapper = MaskFormerPanopticDatasetMapper(cfg, True)
         # DETR-style dataset mapper for COCO panoptic segmentation
         elif cfg.INPUT.DATASET_MAPPER_NAME == "detr_panoptic":
             mapper = DETRPanopticDatasetMapper(cfg, True)
-        elif cfg.INPUT.DATASET_MAPPER_NAME == "deliver_multimodal_semantic":
-            mapper = DeliverMultimodalSemanticDatasetMapper(cfg, True)
         else:
             mapper = None
         return build_detection_train_loader(cfg, mapper=mapper)
 
     @classmethod
     def build_test_loader(cls, cfg, dataset_name):
-        if cfg.INPUT.DATASET_MAPPER_NAME == "deliver_multimodal_semantic":
-            mapper = DeliverMultimodalSemanticDatasetMapper(cfg, False)
-        else:
-            mapper = None
-        return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
+        if cfg.INPUT.DATASET_MAPPER_NAME == "rgbx_semantic":
+            mapper = RGBXSemanticDatasetMapper(cfg, False)
+            return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
+        return super().build_test_loader(cfg, dataset_name)
 
     @classmethod
     def build_lr_scheduler(cls, cfg, optimizer):
@@ -347,12 +717,20 @@ def setup(args):
     add_cat_seg_config(cfg)
     cfg.merge_from_file(args.config_file)
     cfg.merge_from_list(args.opts)
-    register_deliver(
-        root=cfg.DATASETS.DELIVER_ROOT,
-        modals=list(cfg.DATASETS.DELIVER_MODALS),
-        qwen_labels=cfg.DATASETS.DELIVER_QWEN_LABELS,
-        case=cfg.DATASETS.DELIVER_CASE,
-    )
+    if (
+        not args.eval_only
+        and cfg.MODEL.TBF_ENABLED
+        and (cfg.LOSS.LAMBDA_REL > 0 or cfg.LOSS.LAMBDA_UTIL > 0)
+        and not cfg.DATASETS.QWEN_POLICY_ROOT
+    ):
+        raise ValueError(
+            "DATASETS.QWEN_POLICY_ROOT must be set when TBF Qwen losses are enabled."
+        )
+    os.environ["CATSEG_MAX_SAMPLES"] = str(cfg.TEST.MAX_SAMPLES)
+    if cfg.MODEL.TBF_ENABLED and cfg.LOSS.CF_WARMUP_EPOCHS > 0 and cfg.LOSS.CF_WARMUP_ITERS <= 0:
+        train_count = sum(len(DatasetCatalog.get(name)) for name in cfg.DATASETS.TRAIN)
+        iters_per_epoch = max(1, math.ceil(train_count / max(1, cfg.SOLVER.IMS_PER_BATCH)))
+        cfg.LOSS.CF_WARMUP_ITERS = max(1, int(round(cfg.LOSS.CF_WARMUP_EPOCHS * iters_per_epoch)))
     cfg.freeze()
     default_setup(cfg, args)
     # Setup logger for "mask_former" module
