@@ -95,8 +95,17 @@ def add_cat_seg_config(cfg):
     cfg.MODEL.TBF_ENABLED = False
     cfg.MODEL.X_MODALITY = "thermal"
     cfg.MODEL.X_ADAPTER_DIM = 128
+    cfg.MODEL.X_STEM_ENABLED = True
+    cfg.MODEL.X_STEM_DIM = 32
+    cfg.MODEL.X_STEM_RESIDUAL_SCALE = 0.1
+    cfg.MODEL.X_CLIP_PIXEL_MEAN = [127.5, 127.5, 127.5]
+    cfg.MODEL.X_CLIP_PIXEL_STD = [50.0, 50.0, 50.0]
     cfg.MODEL.THINK_HIDDEN_DIM = 128
     cfg.MODEL.FUSION_ZERO_INIT = True
+    cfg.MODEL.FUSION_RESIDUAL_SCALE = 0.75
+    cfg.MODEL.FUSION_GAMMA_MAX = 1.0
+    cfg.MODEL.FREEZE_RGB_LINE = False
+    cfg.MODEL.FREEZE_THINK_HEADS = False
 
     cfg.LOSS = CN()
     cfg.LOSS.LAMBDA_REL = 1.0
@@ -105,6 +114,11 @@ def add_cat_seg_config(cfg):
     cfg.LOSS.CF_WARMUP_EPOCHS = 5
     cfg.LOSS.CF_WARMUP_ITERS = 0
     cfg.LOSS.CF_TEMPERATURE = 0.5
+    cfg.LOSS.CF_CONF_THRESHOLD = 0.0
+    cfg.LOSS.CF_CONF_POWER = 1.0
+    cfg.LOSS.LAMBDA_GATE_SPARSITY = 0.0
+    cfg.LOSS.LAMBDA_RGB_PRESERVE = 0.0
+    cfg.LOSS.RGB_PRESERVE_UTILITY_THRESHOLD = 0.2
 
     cfg.TEST.SLIDING_WINDOW = False
     cfg.TEST.MAX_SAMPLES = 0
@@ -115,3 +129,5 @@ def add_cat_seg_config(cfg):
     cfg.TEST.BEST_CHECKPOINTER = True
     cfg.TEST.BEST_METRIC = "sem_seg/mIoU"
     cfg.TEST.BEST_MODE = "max"
+    cfg.TEST.EVAL_BEST_MODEL = True
+    cfg.TEST.BEST_INFERENCE_DIR = "inference_best"

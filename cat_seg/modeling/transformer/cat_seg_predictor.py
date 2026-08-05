@@ -45,6 +45,8 @@ class CATSegPredictor(nn.Module):
         tbf_enabled: bool,
         think_hidden_dim: int,
         fusion_zero_init: bool,
+        fusion_residual_scale: float,
+        fusion_gamma_max: float,
     ):
         """
         Args:
@@ -116,6 +118,8 @@ class CATSegPredictor(nn.Module):
             tbf_enabled=tbf_enabled,
             think_hidden_dim=think_hidden_dim,
             fusion_zero_init=fusion_zero_init,
+            fusion_residual_scale=fusion_residual_scale,
+            fusion_gamma_max=fusion_gamma_max,
             )
         self.transformer = transformer
         
@@ -154,6 +158,8 @@ class CATSegPredictor(nn.Module):
         ret["tbf_enabled"] = cfg.MODEL.TBF_ENABLED
         ret["think_hidden_dim"] = cfg.MODEL.THINK_HIDDEN_DIM
         ret["fusion_zero_init"] = cfg.MODEL.FUSION_ZERO_INIT
+        ret["fusion_residual_scale"] = cfg.MODEL.FUSION_RESIDUAL_SCALE
+        ret["fusion_gamma_max"] = cfg.MODEL.FUSION_GAMMA_MAX
 
         return ret
 

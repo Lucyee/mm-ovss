@@ -4,6 +4,8 @@
 # Written by Seokju Cho and Heeseong Shin
 # --------------------------------------------------------
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -556,8 +558,24 @@ class Up(nn.Module):
 
 
 class SelectiveFusion(nn.Module):
-    def __init__(self, prompt_channel=1, text_dim=512, hidden_dim=128, zero_init=True):
+    def __init__(
+        self,
+        prompt_channel=1,
+        text_dim=512,
+        hidden_dim=128,
+        zero_init=True,
+        residual_scale=1.0,
+        gamma_max=1.0,
+    ):
         super().__init__()
+        self.gamma_max = float(gamma_max)
+        init_gamma = min(max(float(residual_scale), 1e-4), self.gamma_max - 1e-4)
+        init_gamma_ratio = init_gamma / self.gamma_max
+        init_gate_weight = math.log(math.expm1(1.0))
+        self.gate_q_weight_raw = nn.Parameter(torch.tensor(init_gate_weight))
+        self.gate_u_weight_raw = nn.Parameter(torch.tensor(init_gate_weight))
+        self.gate_bias = nn.Parameter(torch.tensor(-0.5))
+        self.alpha_raw = nn.Parameter(torch.tensor(math.log(init_gamma_ratio / (1.0 - init_gamma_ratio))))
         self.q_head = nn.Sequential(
             nn.Conv2d(3, hidden_dim, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
@@ -586,6 +604,7 @@ class SelectiveFusion(nn.Module):
         s_x = corr_x.mean(dim=1)
         probs_x = torch.softmax(s_x, dim=1)
         entropy = -(probs_x * torch.log(probs_x.clamp_min(1e-6))).sum(dim=1, keepdim=True)
+        entropy = entropy / math.log(max(s_x.shape[1], 2))
         q_input = torch.cat(
             [
                 s_x.max(dim=1, keepdim=True)[0],
@@ -594,7 +613,8 @@ class SelectiveFusion(nn.Module):
             ],
             dim=1,
         )
-        q = torch.sigmoid(self.q_head(q_input))
+        q_logit = self.q_head(q_input)
+        q = torch.sigmoid(q_logit)
 
         text_context = text_feats.mean(dim=-2)
         text_context = text_context / text_context.norm(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -604,21 +624,36 @@ class SelectiveFusion(nn.Module):
         cost_terms = torch.stack([s_rgb, s_x, s_x - s_rgb], dim=-1)
         text_context = text_context[:, :, None, None, :].expand(b, t, h, w, c)
         utility_input = torch.cat([cost_terms, text_context], dim=-1)
-        u = torch.sigmoid(self.utility_mlp(utility_input).squeeze(-1))
+        u_logit = self.utility_mlp(utility_input).squeeze(-1)
+        u = torch.sigmoid(u_logit)
 
-        gate = q * u
+        gate_q_weight = F.softplus(self.gate_q_weight_raw)
+        gate_u_weight = F.softplus(self.gate_u_weight_raw)
+        gate_logit = gate_q_weight * q_logit + gate_u_weight * u_logit + self.gate_bias
+        gate = torch.sigmoid(gate_logit)
+        gamma = self.gamma_max * torch.sigmoid(self.alpha_raw)
+        fusion_gate = gamma * gate
         delta_input = rearrange(
             torch.cat([corr_rgb, corr_x, corr_x - corr_rgb], dim=1),
             "B P T H W -> (B T) P H W",
         )
         delta = self.residual_head(delta_input)
         delta = rearrange(delta, "(B T) P H W -> B P T H W", B=corr_rgb.shape[0], T=corr_rgb.shape[2])
-        fused = corr_rgb + gate[:, None] * delta
-        trial = corr_rgb + delta
+        fused = corr_rgb + fusion_gate[:, None] * delta
+        trial = corr_rgb + gamma * delta
         return fused, {
             "q": q,
             "u": u,
             "g": gate,
+            "fusion_gate": fusion_gate,
+            "alpha": gamma,
+            "gamma": gamma,
+            "gamma_max": torch.as_tensor(self.gamma_max, device=gamma.device),
+            "gate_q_weight": gate_q_weight,
+            "gate_u_weight": gate_u_weight,
+            "gate_bias": self.gate_bias,
+            "q_logit": q_logit,
+            "u_logit": u_logit,
             "s_rgb": s_rgb,
             "s_x": s_x,
             "delta": delta,
@@ -648,6 +683,8 @@ class Aggregator(nn.Module):
         tbf_enabled=False,
         think_hidden_dim=128,
         fusion_zero_init=True,
+        fusion_residual_scale=1.0,
+        fusion_gamma_max=1.0,
     ) -> None:
         """
         Cost Aggregation Model for CAT-Seg
@@ -715,6 +752,8 @@ class Aggregator(nn.Module):
             text_dim=text_guidance_dim,
             hidden_dim=think_hidden_dim,
             zero_init=fusion_zero_init,
+            residual_scale=fusion_residual_scale,
+            gamma_max=fusion_gamma_max,
         ) if tbf_enabled else None
 
     def feature_map(self, img_feats, text_feats):

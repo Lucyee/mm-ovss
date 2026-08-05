@@ -92,8 +92,18 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
         self._vis_dir = vis_dir or (os.path.join(output_dir, "visualizations") if output_dir else "")
         self._gate_stats = bool(gate_stats)
         self._gate_stats_dir = gate_stats_dir or output_dir
-        self._gate_values = {"q": [], "g_all": [], "g_gt": []}
-        self._gate_class_values = defaultdict(lambda: {"q": [], "u": [], "g": []})
+        self._gate_values = {"q": [], "g_all": [], "g_gt": [], "fusion_gate_all": [], "fusion_gate_gt": []}
+        self._gate_class_values = defaultdict(lambda: {"q": [], "u": [], "g": [], "fusion_gate": []})
+        self._rgb_conf_matrix = np.zeros((self._num_classes + 1, self._num_classes + 1), dtype=np.int64)
+
+    def reset(self):
+        super().reset()
+        if hasattr(self, "_gate_values"):
+            self._gate_values = {"q": [], "g_all": [], "g_gt": [], "fusion_gate_all": [], "fusion_gate_gt": []}
+        if hasattr(self, "_gate_class_values"):
+            self._gate_class_values = defaultdict(lambda: {"q": [], "u": [], "g": [], "fusion_gate": []})
+        if hasattr(self, "_rgb_conf_matrix"):
+            self._rgb_conf_matrix = np.zeros_like(self._conf_matrix)
 
     def _read_mapped_gt(self, input):
         record = self._dataset_records_by_file.get(input.get("file_name"), {})
@@ -238,26 +248,37 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
         q = stats["q"].detach().cpu().float().numpy()
         u = stats["u"].detach().cpu().float().numpy()
         g = stats["g"].detach().cpu().float().numpy()
+        fusion_gate = stats.get("fusion_gate")
+        if fusion_gate is not None:
+            fusion_gate = fusion_gate.detach().cpu().float().numpy()
         if q.ndim == 3 and q.shape[0] == 1:
             q = q[0]
         if q.ndim != 2 or u.ndim != 3 or g.ndim != 3:
             return
+        if fusion_gate is not None and fusion_gate.ndim != 3:
+            fusion_gate = None
 
         token_gt = self._resize_label_nearest(gt, q.shape)
         valid = (token_gt >= 0) & (token_gt < self._num_classes)
 
         self._gate_values["q"].append(q.reshape(-1))
         self._gate_values["g_all"].append(g.reshape(-1))
+        if fusion_gate is not None:
+            self._gate_values["fusion_gate_all"].append(fusion_gate.reshape(-1))
         if valid.any():
             rows, cols = np.where(valid)
             cls = token_gt[rows, cols]
             self._gate_values["g_gt"].append(g[cls, rows, cols])
+            if fusion_gate is not None:
+                self._gate_values["fusion_gate_gt"].append(fusion_gate[cls, rows, cols])
             for class_id in np.unique(cls):
                 mask = valid & (token_gt == class_id)
                 class_id = int(class_id)
                 self._gate_class_values[class_id]["q"].append(q[mask])
                 self._gate_class_values[class_id]["u"].append(u[class_id][mask])
                 self._gate_class_values[class_id]["g"].append(g[class_id][mask])
+                if fusion_gate is not None:
+                    self._gate_class_values[class_id]["fusion_gate"].append(fusion_gate[class_id][mask])
 
     @staticmethod
     def _stats(values):
@@ -277,6 +298,25 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
     def _fmt(value):
         return "" if value is None else f"{value:.6f}"
 
+    def _per_class_metrics(self, conf_matrix, scale=100.0):
+        matrix = conf_matrix[: self._num_classes, : self._num_classes].astype(np.float64)
+        tp = np.diag(matrix)
+        pred_count = matrix.sum(axis=1)
+        gt_count = matrix.sum(axis=0)
+        denom_iou = pred_count + gt_count - tp
+        metrics = []
+        for class_id in range(self._num_classes):
+            iou = None if gt_count[class_id] <= 0 or denom_iou[class_id] <= 0 else float(scale * tp[class_id] / denom_iou[class_id])
+            acc = None if gt_count[class_id] <= 0 else float(scale * tp[class_id] / gt_count[class_id])
+            metrics.append({"iou": iou, "acc": acc})
+        valid_ious = [item["iou"] for item in metrics if item["iou"] is not None]
+        valid_accs = [item["acc"] for item in metrics if item["acc"] is not None]
+        return {
+            "per_class": metrics,
+            "mean_iou": None if not valid_ious else float(np.mean(valid_ious)),
+            "mean_acc": None if not valid_accs else float(np.mean(valid_accs)),
+        }
+
     def _write_gate_stats(self):
         if not self._gate_stats or not self._gate_stats_dir or not is_main_process():
             return
@@ -288,13 +328,34 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
             "q": self._stats(self._gate_values["q"]),
             "g_all": self._stats(self._gate_values["g_all"]),
             "g_gt": self._stats(self._gate_values["g_gt"]),
+            "fusion_gate_all": self._stats(self._gate_values["fusion_gate_all"]),
+            "fusion_gate_gt": self._stats(self._gate_values["fusion_gate_gt"]),
         }
+        fused_metrics = self._per_class_metrics(self._conf_matrix)
+        rgb_metrics = self._per_class_metrics(self._rgb_conf_matrix)
+        overall["fused_mIoU_from_conf"] = fused_metrics["mean_iou"]
+        overall["rgb_mIoU_from_aux"] = rgb_metrics["mean_iou"]
+        overall["delta_mIoU_fused_minus_rgb"] = (
+            None if fused_metrics["mean_iou"] is None or rgb_metrics["mean_iou"] is None
+            else fused_metrics["mean_iou"] - rgb_metrics["mean_iou"]
+        )
         per_class = []
         for class_id in range(self._num_classes):
             values = self._gate_class_values.get(class_id, {})
             q_stats = self._stats(values.get("q", []))
             u_stats = self._stats(values.get("u", []))
             g_stats = self._stats(values.get("g", []))
+            fusion_gate_stats = self._stats(values.get("fusion_gate", []))
+            fused_item = fused_metrics["per_class"][class_id]
+            rgb_item = rgb_metrics["per_class"][class_id]
+            delta_iou = (
+                None if fused_item["iou"] is None or rgb_item["iou"] is None
+                else fused_item["iou"] - rgb_item["iou"]
+            )
+            delta_acc = (
+                None if fused_item["acc"] is None or rgb_item["acc"] is None
+                else fused_item["acc"] - rgb_item["acc"]
+            )
             per_class.append({
                 "class_id": class_id,
                 "class_name": names[class_id] if class_id < len(names) else f"class_{class_id}",
@@ -304,13 +365,34 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
                 "g_gt_mean": g_stats["mean"],
                 "g_gt_p50": g_stats["p50"],
                 "g_gt_p90": g_stats["p90"],
+                "fusion_gate_gt_mean": fusion_gate_stats["mean"],
+                "fused_iou": fused_item["iou"],
+                "rgb_iou": rgb_item["iou"],
+                "delta_iou_fused_minus_rgb": delta_iou,
+                "fused_acc": fused_item["acc"],
+                "rgb_acc": rgb_item["acc"],
+                "delta_acc_fused_minus_rgb": delta_acc,
             })
 
         payload = {"overall": overall, "per_class": per_class}
         with open(os.path.join(self._gate_stats_dir, "gate_stats.json"), "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 
-        header = ["class_id", "class_name", "token_count", "q_mean", "u_gt_mean", "g_gt_mean", "g_gt_p50", "g_gt_p90"]
+        header = [
+            "class_id",
+            "class_name",
+            "token_count",
+            "q_mean",
+            "u_gt_mean",
+            "g_gt_mean",
+            "fusion_gate_gt_mean",
+            "fused_iou",
+            "rgb_iou",
+            "delta_iou",
+            "fused_acc",
+            "rgb_acc",
+            "delta_acc",
+        ]
         rows = []
         for item in per_class:
             rows.append([
@@ -320,8 +402,13 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
                 self._fmt(item["q_mean"]),
                 self._fmt(item["u_gt_mean"]),
                 self._fmt(item["g_gt_mean"]),
-                self._fmt(item["g_gt_p50"]),
-                self._fmt(item["g_gt_p90"]),
+                self._fmt(item["fusion_gate_gt_mean"]),
+                self._fmt(item["fused_iou"]),
+                self._fmt(item["rgb_iou"]),
+                self._fmt(item["delta_iou_fused_minus_rgb"]),
+                self._fmt(item["fused_acc"]),
+                self._fmt(item["rgb_acc"]),
+                self._fmt(item["delta_acc_fused_minus_rgb"]),
             ])
         widths = [len(x) for x in header]
         for row in rows:
@@ -330,10 +417,13 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
         with open(os.path.join(self._gate_stats_dir, "gate_stats.txt"), "w", encoding="utf-8") as f:
             f.write("overall\n")
             for key, stats in overall.items():
-                f.write(
-                    f"{key}: count={stats['count']} mean={self._fmt(stats['mean'])} "
-                    f"p50={self._fmt(stats['p50'])} p90={self._fmt(stats['p90'])}\n"
-                )
+                if isinstance(stats, dict):
+                    f.write(
+                        f"{key}: count={stats['count']} mean={self._fmt(stats['mean'])} "
+                        f"p50={self._fmt(stats['p50'])} p90={self._fmt(stats['p90'])}\n"
+                    )
+                else:
+                    f.write(f"{key}: {self._fmt(stats)}\n")
             f.write("\nper_class\n")
             f.write("  ".join(str(value).ljust(widths[idx]) for idx, value in enumerate(header)).rstrip() + "\n")
             f.write("  ".join("-" * width for width in widths).rstrip() + "\n")
@@ -349,40 +439,54 @@ class RGBXSemSegEvaluator(SemSegEvaluator):
                 "q": values.get("q", []),
                 "u": values.get("u", []),
                 "g": values.get("g", []),
+                "fusion_gate": values.get("fusion_gate", []),
             }
             for class_id, values in self._gate_class_values.items()
         }
         gathered_values = all_gather(self._gate_values)
         gathered_class_values = all_gather(class_values)
+        gathered_rgb_conf = all_gather(self._rgb_conf_matrix)
         if not is_main_process():
             return
 
-        merged_values = {"q": [], "g_all": [], "g_gt": []}
+        merged_values = {"q": [], "g_all": [], "g_gt": [], "fusion_gate_all": [], "fusion_gate_gt": []}
         for shard in gathered_values:
             for key in merged_values:
                 merged_values[key].extend(shard.get(key, []))
 
-        merged_class_values = defaultdict(lambda: {"q": [], "u": [], "g": []})
+        merged_class_values = defaultdict(lambda: {"q": [], "u": [], "g": [], "fusion_gate": []})
         for shard in gathered_class_values:
             for class_id, values in shard.items():
                 class_id = int(class_id)
-                for key in ("q", "u", "g"):
+                for key in ("q", "u", "g", "fusion_gate"):
                     merged_class_values[class_id][key].extend(values.get(key, []))
 
         self._gate_values = merged_values
         self._gate_class_values = merged_class_values
+        self._rgb_conf_matrix = sum(gathered_rgb_conf)
 
     def process(self, inputs, outputs):
         for input, output in zip(inputs, outputs):
             output_dict = output
             output = output_dict["sem_seg"].argmax(dim=0).to(self._cpu_device)
             pred = output.numpy().astype(np.int64, copy=False)
+            rgb_pred = None
+            if self._gate_stats and "sem_seg_rgb" in output_dict:
+                rgb_output = output_dict["sem_seg_rgb"].argmax(dim=0).to(self._cpu_device)
+                rgb_pred = rgb_output.numpy().astype(np.int64, copy=False)
             gt = self._read_mapped_gt(input)
             self._save_visualization(input, pred, gt)
             self._update_gate_stats(output_dict, gt)
 
             valid_gt = (gt >= 0) & (gt < self._num_classes)
             gt = np.where(valid_gt, gt, self._num_classes)
+            if rgb_pred is not None:
+                valid_rgb_pred = (rgb_pred >= 0) & (rgb_pred < self._num_classes)
+                rgb_pred = np.where(valid_rgb_pred, rgb_pred, self._num_classes)
+                self._rgb_conf_matrix += np.bincount(
+                    (self._num_classes + 1) * rgb_pred.reshape(-1) + gt.reshape(-1),
+                    minlength=self._rgb_conf_matrix.size,
+                ).reshape(self._rgb_conf_matrix.shape)
             valid_pred = (pred >= 0) & (pred < self._num_classes)
             pred = np.where(valid_pred, pred, self._num_classes)
 
@@ -706,6 +810,21 @@ class Trainer(DefaultTrainer):
         res = OrderedDict({k + "_TTA": v for k, v in res.items()})
         return res
 
+    @classmethod
+    def test_with_output_root(cls, cfg, model, output_root):
+        eval_cfg = cfg.clone()
+        eval_cfg.defrost()
+        eval_cfg.TEST.GATE_STATS_DIR = ""
+        eval_cfg.TEST.VIS_DIR = ""
+        eval_cfg.freeze()
+
+        multi_dataset = len(eval_cfg.DATASETS.TEST) > 1
+        evaluators = []
+        for name in eval_cfg.DATASETS.TEST:
+            output_folder = os.path.join(output_root, name) if multi_dataset else output_root
+            evaluators.append(cls.build_evaluator(eval_cfg, name, output_folder=output_folder))
+        return cls.test(eval_cfg, model, evaluators)
+
 
 def setup(args):
     """
@@ -755,7 +874,24 @@ def main(args):
 
     trainer = Trainer(cfg)
     trainer.resume_or_load(resume=args.resume)
-    return trainer.train()
+    train_res = trainer.train()
+    if cfg.TEST.EVAL_BEST_MODEL:
+        comm.synchronize()
+        logger = logging.getLogger("detectron2.trainer")
+        best_path = os.path.join(cfg.OUTPUT_DIR, "model_best.pth")
+        if os.path.exists(best_path):
+            logger.info("Running inference with best checkpoint: %s", best_path)
+            DetectionCheckpointer(trainer.model, save_dir=cfg.OUTPUT_DIR).resume_or_load(
+                best_path, resume=False
+            )
+            best_output = os.path.join(cfg.OUTPUT_DIR, cfg.TEST.BEST_INFERENCE_DIR)
+            res_best = Trainer.test_with_output_root(cfg, trainer.model, best_output)
+            if comm.is_main_process():
+                with open(os.path.join(cfg.OUTPUT_DIR, "model_best_eval_results.json"), "w", encoding="utf-8") as f:
+                    json.dump(res_best, f, indent=2)
+        else:
+            logger.warning("TEST.EVAL_BEST_MODEL is enabled but %s does not exist.", best_path)
+    return train_res
 
 
 if __name__ == "__main__":
