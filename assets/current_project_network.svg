@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <defs>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#253244"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#1f6feb"/>
+    </marker>
+    <marker id="arrowRed" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="strokeWidth">
+      <path d="M2,2 L10,6 L2,10 Z" fill="#c2410c"/>
+    </marker>
+    <style>
+      .bg { fill: #fbfcff; }
+      .panel { fill: #ffffff; stroke: #d8dee9; stroke-width: 1.4; rx: 18; }
+      .panelTitle { font: 700 19px Arial, Helvetica, sans-serif; fill: #253244; letter-spacing: 0; }
+      .box { fill: #ffffff; stroke: #9aa7b8; stroke-width: 1.6; rx: 10; }
+      .rgb { fill: #edf5ff; stroke: #4f8fd7; }
+      .x { fill: #fff2e8; stroke: #e07a2f; }
+      .text { fill: #effaf4; stroke: #3b9f62; }
+      .fusion { fill: #fff8db; stroke: #b08900; }
+      .decoder { fill: #f3f0ff; stroke: #7c65c1; }
+      .loss { fill: #fff0f3; stroke: #cf4961; }
+      .small { font: 400 18px Arial, Helvetica, sans-serif; fill: #344154; letter-spacing: 0; }
+      .tiny { font: 400 15px Arial, Helvetica, sans-serif; fill: #566376; letter-spacing: 0; }
+      .math { font: 600 16px Arial, Helvetica, sans-serif; fill: #253244; letter-spacing: 0; }
+      .label { font: 700 15px Arial, Helvetica, sans-serif; fill: #516074; letter-spacing: 0; text-transform: uppercase; }
+      .arrow { fill: none; stroke: #253244; stroke-width: 2.2; marker-end: url(#arrow); }
+      .blueArrow { fill: none; stroke: #1f6feb; stroke-width: 2.4; marker-end: url(#arrowBlue); }
+      .redArrow { fill: none; stroke: #c2410c; stroke-width: 2; stroke-dasharray: 8 8; marker-end: url(#arrowRed); }
+      .thin { fill: none; stroke: #7a8699; stroke-width: 1.5; marker-end: url(#arrow); }
+      .dash { fill: none; stroke: #7a8699; stroke-width: 1.8; stroke-dasharray: 7 7; marker-end: url(#arrow); }
+      .chip { fill: #f7f9fc; stroke: #c9d2df; stroke-width: 1.1; rx: 16; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1600" height="900"/>
+  <text x="70" y="58" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" fill="#1d2735">Qwen-Guided RGB-X CAT-Seg Architecture</text>
+  <text x="70" y="88" class="tiny">Current mm-ovss implementation: CLIP dense encoding, token-level RGB-X fusion, CAT-Seg cost aggregation, and auxiliary policy supervision.</text>
+
+  <rect class="panel" x="52" y="122" width="270" height="656"/>
+  <text x="82" y="160" class="panelTitle">Inputs</text>
+
+  <rect class="box rgb" x="82" y="188" width="210" height="86"/>
+  <text x="106" y="222" class="small" font-weight="700">RGB image</text>
+  <text x="106" y="250" class="tiny">image tensor</text>
+
+  <rect class="box x" x="82" y="304" width="210" height="86"/>
+  <text x="106" y="338" class="small" font-weight="700">X image</text>
+  <text x="106" y="366" class="tiny">thermal / depth / SAR</text>
+
+  <rect class="box text" x="82" y="420" width="210" height="92"/>
+  <text x="106" y="454" class="small" font-weight="700">Class names</text>
+  <text x="106" y="482" class="tiny">prompt templates</text>
+
+  <rect class="box loss" x="82" y="548" width="210" height="112"/>
+  <text x="106" y="582" class="small" font-weight="700">Training labels</text>
+  <text x="106" y="610" class="tiny">semantic mask</text>
+  <text x="106" y="634" class="tiny">Qwen policy maps</text>
+
+  <rect class="panel" x="362" y="122" width="390" height="656"/>
+  <text x="392" y="160" class="panelTitle">Shared CLIP Encoding</text>
+
+  <rect class="box" x="412" y="198" width="290" height="152"/>
+  <text x="442" y="235" class="small" font-weight="700">CLIP image encoder</text>
+  <text x="442" y="264" class="tiny">ViT-B/16 or ViT-L/14@336px</text>
+  <text x="442" y="294" class="math">dense=True</text>
+  <text x="442" y="322" class="tiny">shared weights for RGB and X</text>
+
+  <rect class="box rgb" x="408" y="390" width="300" height="86"/>
+  <text x="432" y="424" class="small" font-weight="700">RGB dense tokens</text>
+  <text x="432" y="452" class="math">Z_rgb -> F_rgb</text>
+
+  <rect class="box x" x="408" y="504" width="300" height="104"/>
+  <text x="432" y="538" class="small" font-weight="700">X residual adapter</text>
+  <text x="432" y="566" class="math">Z_x + MLP(Z_x)</text>
+  <text x="432" y="590" class="tiny">uses CLIP embedding dim</text>
+
+  <rect class="box" x="408" y="640" width="300" height="84"/>
+  <text x="432" y="674" class="small" font-weight="700">Visual guidance</text>
+  <text x="432" y="702" class="math">res3, res4, res5 from ViT hooks</text>
+
+  <rect class="panel" x="790" y="122" width="350" height="222"/>
+  <text x="820" y="160" class="panelTitle">Text Branch</text>
+
+  <rect class="box text" x="835" y="196" width="260" height="78"/>
+  <text x="860" y="229" class="small" font-weight="700">CLIP text encoder</text>
+  <text x="860" y="254" class="tiny">prompt ensemble</text>
+
+  <rect class="box text" x="835" y="294" width="260" height="60"/>
+  <text x="860" y="331" class="math">T: class text embeddings</text>
+
+  <rect class="panel" x="790" y="386" width="350" height="392"/>
+  <text x="820" y="424" class="panelTitle">TBF Selective Fusion</text>
+
+  <rect class="box fusion" x="830" y="456" width="270" height="84"/>
+  <text x="854" y="490" class="small" font-weight="700">Cosine correlation</text>
+  <text x="854" y="518" class="math">C_rgb = F_rgb x T,  C_x = F_x x T</text>
+
+  <rect class="box fusion" x="830" y="570" width="270" height="112"/>
+  <text x="854" y="602" class="small" font-weight="700">Selective fusion</text>
+  <text x="854" y="630" class="math">q = reliability(C_x, C_rgb)</text>
+  <text x="854" y="654" class="math">u = class utility(C, T)</text>
+  <text x="854" y="678" class="math">C_fuse = C_rgb + q u Delta</text>
+
+  <rect class="panel" x="1180" y="122" width="368" height="656"/>
+  <text x="1210" y="160" class="panelTitle">CAT-Seg Decoder</text>
+
+  <rect class="box decoder" x="1228" y="198" width="272" height="96"/>
+  <text x="1252" y="233" class="small" font-weight="700">Correlation embedding</text>
+  <text x="1252" y="261" class="tiny">7x7 conv over prompt channels</text>
+
+  <rect class="box decoder" x="1228" y="330" width="272" height="130"/>
+  <text x="1252" y="364" class="small" font-weight="700">Aggregator layers</text>
+  <text x="1252" y="392" class="tiny">Swin spatial aggregation</text>
+  <text x="1252" y="418" class="tiny">class attention with text guidance</text>
+  <text x="1252" y="444" class="tiny">fixed class top-k / padding</text>
+
+  <rect class="box decoder" x="1228" y="496" width="272" height="96"/>
+  <text x="1252" y="531" class="small" font-weight="700">Guided upsampling</text>
+  <text x="1252" y="559" class="tiny">decoder1 / decoder2 + visual guidance</text>
+
+  <rect class="box rgb" x="1228" y="628" width="272" height="82"/>
+  <text x="1252" y="663" class="small" font-weight="700">Semantic logits</text>
+  <text x="1252" y="690" class="math">K x H x W</text>
+
+  <rect class="chip" x="1212" y="732" width="310" height="34"/>
+  <text x="1242" y="755" class="tiny">Inference: sigmoid + sem_seg postprocess</text>
+
+  <rect class="box loss" x="816" y="806" width="504" height="58"/>
+  <text x="842" y="842" class="small" font-weight="700">Training objective:</text>
+  <text x="1016" y="842" class="math">L_seg + L_qwen_rel + L_qwen_util + L_cf_gate</text>
+
+  <path class="blueArrow" d="M292,231 C340,231 350,260 408,260"/>
+  <path class="arrow" d="M292,347 C343,347 349,315 408,315"/>
+  <path class="arrow" d="M557,350 L557,390"/>
+  <path class="arrow" d="M557,350 C588,400 584,462 557,504"/>
+  <path class="arrow" d="M557,476 L557,504"/>
+  <path class="arrow" d="M708,433 C762,433 780,466 830,496"/>
+  <path class="arrow" d="M708,556 C762,556 780,548 830,512"/>
+  <path class="arrow" d="M292,466 C520,466 610,235 835,235"/>
+  <path class="arrow" d="M965,274 L965,294"/>
+  <path class="thin" d="M965,354 C965,404 965,424 965,456"/>
+  <path class="arrow" d="M1100,498 C1146,498 1164,246 1228,246"/>
+  <path class="arrow" d="M1100,626 C1158,626 1170,382 1228,382"/>
+  <path class="thin" d="M708,682 C1020,682 1050,548 1228,548"/>
+  <path class="arrow" d="M1364,294 L1364,330"/>
+  <path class="arrow" d="M1364,460 L1364,496"/>
+  <path class="arrow" d="M1364,592 L1364,628"/>
+  <path class="redArrow" d="M292,604 C545,604 616,835 816,835"/>
+  <path class="redArrow" d="M1364,710 C1364,790 1325,806 1278,820"/>
+  <path class="redArrow" d="M965,682 C965,760 1005,782 1068,806"/>
+
+  <text x="334" y="216" class="label">RGB pass</text>
+  <text x="330" y="366" class="label">X pass</text>
+  <text x="620" y="424" class="tiny">tokens</text>
+  <text x="618" y="548" class="tiny">adapted tokens</text>
+  <text x="1012" y="408" class="tiny">text guidance</text>
+  <text x="1004" y="742" class="tiny">aux outputs q, u, g</text>
+  <text x="645" y="732" class="tiny">appearance guidance</text>
+  <text x="350" y="805" class="tiny" fill="#c2410c">dashed paths are training-only supervision</text>
+</svg>

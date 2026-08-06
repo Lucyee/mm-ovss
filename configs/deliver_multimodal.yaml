@@ -1,0 +1,37 @@
+_BASE_: "config.yaml"
+MODEL:
+  PROMPT_ENSEMBLE_TYPE: "single"
+  SEM_SEG_HEAD:
+    NUM_CLASSES: 25
+    TRAIN_CLASS_JSON: "datasets/deliver25.json"
+    TEST_CLASS_JSON: "datasets/deliver25.json"
+    NUM_LAYERS: 2
+    POOLING_SIZES: [2, 2]
+  MULTIMODAL:
+    ENABLED: True
+    MODALS: ["img", "depth", "event", "lidar"]
+    FUSION_HIDDEN_DIM: 256
+    CONTRIBUTION_LOSS_WEIGHT: 10.0
+DATASETS:
+  TRAIN: ("deliver_train_sem_seg",)
+  TEST: ("deliver_val_sem_seg",)
+  DELIVER_ROOT: "/data/LuxiLi/DELIVER"
+  DELIVER_MODALS: ["img", "depth", "event", "lidar"]
+  DELIVER_QWEN_LABELS: "datasets/deliver_qwen_train.json"
+  DELIVER_CASE: ""
+INPUT:
+  MIN_SIZE_TRAIN: (1024,)
+  MAX_SIZE_TRAIN: 1024
+  MIN_SIZE_TEST: 1024
+  MAX_SIZE_TEST: 1024
+  CROP:
+    ENABLED: True
+    TYPE: "absolute"
+    SIZE: (1024, 1024)
+  COLOR_AUG_SSD: False
+  SIZE_DIVISIBILITY: 384
+  DATASET_MAPPER_NAME: "deliver_multimodal_semantic"
+SOLVER:
+  IMS_PER_BATCH: 4
+TEST:
+  EVAL_PERIOD: 5000
